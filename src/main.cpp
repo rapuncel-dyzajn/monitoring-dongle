@@ -10,15 +10,16 @@
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_err.h>
+#include <esp_log.h>
 
 #include "nvs_flash.h"
-#include "PicoSyslog.h"
 #include "FastLED.h"
 #include "usb/usb_host.h"
 #include "usb/cdc_acm_host.h"
 #include "button.h"
 
 #include "hw_config.h"
+#include "syslog.h"
 #include "lgfx_dongle.h"
 #include "wifi_station.h"
 #include "info_helper.h"
@@ -31,7 +32,6 @@
 
 CRGB leds;
 static LGFX_Dongle lcd;
-PicoSyslog::Logger syslog("dongle");
 static button_t btn;
 TimerHandle_t getNameTimer;
 TimerHandle_t rxTimer;
@@ -47,6 +47,7 @@ static int64_t shineTime = 0;
 static cdc_acm_dev_hdl_t cdc_dev = NULL;
 static char tag_name_rx[64];
 static char tag_name_nvs[64];
+static const char *TAG = CONFIG_SYSLOG_TAG;
 
 static bool handle_cdc_rx(const uint8_t *data, size_t data_len, void *arg);
 static void handle_cdc_event(const cdc_acm_host_dev_event_data_t *event, void *user_ctx);
@@ -90,7 +91,7 @@ void line_transmit(unsigned char* line) {
         return;
     }
 
-    syslog.information.printf("%s\n", rtrim(line));
+    ESP_LOGI(TAG, "%s", rtrim(line));
 
     if (xTimerIsTimerActive(getNameTimer) == pdFALSE) {
         return;
@@ -101,7 +102,7 @@ void line_transmit(unsigned char* line) {
         xTimerStop(getNameTimer, 0);
 
         sprintf(tag_name_rx, "%.*s", (int)(pmatch[1].rm_eo - pmatch[1].rm_so), line + pmatch[1].rm_so);
-        syslog.host = tag_name_rx;
+        TAG = tag_name_rx;
         nvs_set_str(hdlNvs, "dongle_tag_name", tag_name_rx);
         draw_info(CONFIG_ESP_WIFI_SSID, CONFIG_SYSLOG_SERVER, tag_name_rx);
     }
@@ -159,10 +160,6 @@ void handle_time_rx_logger(TimerHandle_t xTimer) {
 
         if (line_next != NULL) {
             line_len -= line_next - line;
-            /* TODO: Замінити PicoSyslog на пряму відправку по udp.
-             * Причина: ребутається MCU при послідовному виклику syslog.*.printf().
-             */
-            vTaskDelay(pdMS_TO_TICKS(148)); // Don't ask
         }
         line = line_next;
     } while (line_next != NULL);
@@ -178,49 +175,51 @@ void handle_time_rx_logger(TimerHandle_t xTimer) {
 static void handle_cdc_event(const cdc_acm_host_dev_event_data_t *event, void *user_ctx) {
     switch (event->type) {
         case CDC_ACM_HOST_ERROR:
-            syslog.error.printf("USB: CDC-ACM error has occurred, err_no = %i\n", event->data.error);
+            ESP_LOGE(TAG, "USB: CDC-ACM error has occurred, err_no = %i", event->data.error);
             break;
         case CDC_ACM_HOST_DEVICE_DISCONNECTED:
-            syslog.warning.printf("USB: Device suddenly disconnected\n");
+            ESP_LOGW(TAG, "USB: Device suddenly disconnected");
             ESP_ERROR_CHECK(cdc_acm_host_close(event->data.cdc_hdl));
             break;
         case CDC_ACM_HOST_SERIAL_STATE:
-            syslog.information.printf("USB: Serial state notif 0x%04X\n", event->data.serial_state.val);
+            ESP_LOGI(TAG, "USB: Serial state notif 0x%04X", event->data.serial_state.val);
             break;
         case CDC_ACM_HOST_NETWORK_CONNECTION:
         default:
-            syslog.warning.printf("USB: Unsupported CDC event: %i\n", event->type);
+            ESP_LOGW(TAG, "USB: Unsupported CDC event: %i", event->type);
             break;
     }
 }
 
 void cdc_acm_device_event_cb(usb_device_handle_t dev_hdl) {
-    syslog.information.printf("USB: Getting device information\n");
+    ESP_LOGI(TAG, "USB: Getting device information");
 
     usb_device_info_t dev_info;
     ESP_ERROR_CHECK(usb_host_device_info(dev_hdl, &dev_info));
-    syslog.information.printf("USB:  Bus addr: %d\n", dev_info.dev_addr);
-    syslog.information.printf("USB:  %s speed\n", (const char *[]) {"Low", "Full", "High"}[dev_info.speed]);
-    syslog.information.printf("USB:  bConfigurationValue %d\n", dev_info.bConfigurationValue);
+    ESP_LOGI(TAG, "USB:  Bus addr: %d", dev_info.dev_addr);
+    ESP_LOGI(TAG, "USB:  %s speed", (const char *[]) {"Low", "Full", "High"}[dev_info.speed]);
+    ESP_LOGI(TAG, "USB:  bConfigurationValue %d", dev_info.bConfigurationValue);
     if (dev_info.str_desc_manufacturer) {
         char manufacturer[256];
         string_descriptor(dev_info.str_desc_manufacturer, (char *)manufacturer);
-        syslog.information.printf("USB:  Manufacturer: %s\n", manufacturer);
+        ESP_LOGI(TAG, "USB:  Manufacturer: %s", manufacturer);
     }
     if (dev_info.str_desc_product) {
         char product[256];
         string_descriptor(dev_info.str_desc_product, (char *)product);
-        syslog.information.printf("USB:  Product: %s\n", product);
+        ESP_LOGI(TAG, "USB:  Product: %s", product);
     }
     if (dev_info.str_desc_serial_num) {
         char serial_num[256];
         string_descriptor(dev_info.str_desc_serial_num, (char *)serial_num);
-        syslog.information.printf("USB:  Serial Number: %s\n", serial_num);
+        ESP_LOGI(TAG, "USB:  Serial Number: %s", serial_num);
     }
 }
 
 static void usb_lib_task(void *arg) {
     uint32_t event_flags;
+
+    xTaskNotifyGive((TaskHandle_t *)arg);
 
     while (1) {
         usb_host_lib_handle_events(portMAX_DELAY, &event_flags);
@@ -228,18 +227,18 @@ static void usb_lib_task(void *arg) {
             ESP_ERROR_CHECK(usb_host_device_free_all());
         }
         if (event_flags & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) {
-            syslog.information.printf("USB: All devices freed\n");
+            ESP_LOGI(TAG, "USB: All devices freed");
         }
     }
 }
 
 static void run_usb(void) {
     if (isUSBConnected) {
-        syslog.information.printf("USB: USB has already been connected\n");
+        ESP_LOGI(TAG, "USB: USB has already been connected");
         return;
     }
 
-    syslog.information.printf("USB: Installing USB Host\n");
+    ESP_LOGI(TAG, "USB: Installing USB Host");
     const usb_host_config_t host_config = {
         .skip_phy_setup = false,
         .intr_flags = ESP_INTR_FLAG_LEVEL1,
@@ -250,9 +249,11 @@ static void run_usb(void) {
     BaseType_t task_created;
     task_created = xTaskCreate(usb_lib_task, "usb_lib", 4096, xTaskGetCurrentTaskHandle(), USB_HOST_PRIORITY, &usb_lib_task_hdl);
     assert(task_created == pdTRUE);
-    vTaskDelay(pdMS_TO_TICKS(100));
 
-    syslog.information.printf("USB: Installing CDC-ACM driver\n");
+    uint32_t usb_lib_task_ret = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+    assert(usb_lib_task_ret != 0);
+
+    ESP_LOGI(TAG, "USB: Installing CDC-ACM driver");
     cdc_acm_host_driver_config_t cdc_config = {
         .driver_task_stack_size = 4096,
         .driver_task_priority = 10,
@@ -262,15 +263,15 @@ static void run_usb(void) {
     ESP_ERROR_CHECK(cdc_acm_host_install(&cdc_config));
     vTaskDelay(pdMS_TO_TICKS(100));
 
-    syslog.information.printf("USB: Opening serial\n");
+    ESP_LOGI(TAG, "USB: Opening serial");
     esp_err_t err = cdc_acm_host_open(CDC_HOST_ANY_VID, CDC_HOST_ANY_PID, 0, &dev_config, &cdc_dev);
     if (ESP_OK != err) {
-        syslog.error.printf("USB: Failed to open device: %s\n", esp_err_to_name(err));
+        ESP_LOGE(TAG, "USB: Failed to open device: %s", esp_err_to_name(err));
         return;
     }
     vTaskDelay(pdMS_TO_TICKS(100));
 
-    syslog.information.printf("USB: Setting up line coding\n");
+    ESP_LOGI(TAG, "USB: Setting up line coding");
 
     cdc_acm_line_coding_t line_coding = {
         .dwDTERate = 115200,
@@ -306,7 +307,7 @@ static void run_usb(void) {
         NULL);
 
     isUSBConnected = true;
-    syslog.information.printf("USB: ON\n");
+    ESP_LOGI(TAG, "USB: ON");
 
     const uint8_t msg_init_report[] = "$Report/Interval=10000\n";
     cdc_acm_host_data_tx_blocking(cdc_dev, msg_init_report, sizeof(msg_init_report), 500);
@@ -329,15 +330,12 @@ void led_task(void *param) {
 }
 
 void wifi_connected_cb(void) {
-    syslog.forward_to = nullptr;
-    syslog.host = nvsGetKey("dongle_tag_name", tag_name_nvs, CONFIG_SYSLOG_TAG);
-    syslog.server = CONFIG_SYSLOG_SERVER;
-#ifdef CONFIG_SYSLOG_PORT
-    syslog.port = CONFIG_SYSLOG_PORT;
-#endif
+    TAG = nvsGetKey("dongle_tag_name", tag_name_nvs, CONFIG_SYSLOG_TAG);
+
+    ESP_ERROR_CHECK(syslog_udp_init(CONFIG_SYSLOG_SERVER, CONFIG_SYSLOG_PORT));
 
     isWiFiConnected = true;
-    syslog.information.printf("WiFI: ON\n");
+    ESP_LOGI(TAG, "WiFI: ON");
 
     run_usb();
 }
