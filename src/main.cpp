@@ -38,16 +38,17 @@ TimerHandle_t rxTimer;
 SemaphoreHandle_t rxSemaphore;
 ring_buffer_t rxbuf;
 regex_t regex;
-int reti;
 nvs_handle_t hdlNvs;
 
 boolean isWiFiConnected = false;
 boolean isUSBConnected = false;
 static int64_t shineTime = 0;
 static cdc_acm_dev_hdl_t cdc_dev = NULL;
-static char tag_name_rx[64];
-static char tag_name_nvs[64];
-static const char *TAG = CONFIG_SYSLOG_TAG;
+static syslog_parameters_t *syslog_params = NULL;
+static char tag_name_rx[256];
+static char tag_name_nvs[256];
+static const char *tag_name = CONFIG_SYSLOG_TAG;
+static const char *TAG = "dongle-system";
 
 static bool handle_cdc_rx(const uint8_t *data, size_t data_len, void *arg);
 static void handle_cdc_event(const cdc_acm_host_dev_event_data_t *event, void *user_ctx);
@@ -91,7 +92,7 @@ void line_transmit(unsigned char* line) {
         return;
     }
 
-    ESP_LOGI(TAG, "%s", rtrim(line));
+    ESP_LOGI("dongle-serial", "%s", rtrim(line));
 
     if (xTimerIsTimerActive(getNameTimer) == pdFALSE) {
         return;
@@ -102,7 +103,8 @@ void line_transmit(unsigned char* line) {
         xTimerStop(getNameTimer, 0);
 
         sprintf(tag_name_rx, "%.*s", (int)(pmatch[1].rm_eo - pmatch[1].rm_so), line + pmatch[1].rm_so);
-        TAG = tag_name_rx;
+        tag_name = tag_name_rx;
+        syslog_set_hostname(syslog_params, tag_name_rx);
         nvs_set_str(hdlNvs, "dongle_tag_name", tag_name_rx);
         draw_info(CONFIG_ESP_WIFI_SSID, CONFIG_SYSLOG_SERVER, tag_name_rx);
     }
@@ -330,9 +332,9 @@ void led_task(void *param) {
 }
 
 void wifi_connected_cb(void) {
-    TAG = nvsGetKey("dongle_tag_name", tag_name_nvs, CONFIG_SYSLOG_TAG);
+    tag_name = nvsGetKey("dongle_tag_name", tag_name_nvs, CONFIG_SYSLOG_TAG);
 
-    ESP_ERROR_CHECK(syslog_udp_init(CONFIG_SYSLOG_SERVER, CONFIG_SYSLOG_PORT));
+    syslog_params = syslog_init(Facility::user, tag_name, CONFIG_SYSLOG_SERVER, CONFIG_SYSLOG_PORT);
 
     isWiFiConnected = true;
     ESP_LOGI(TAG, "WiFI: ON");
@@ -341,6 +343,9 @@ void wifi_connected_cb(void) {
 }
 
 void wifi_disconnected_cb(void) {
+    syslog_close(syslog_params);
+    syslog_params = NULL;
+
     isWiFiConnected = false;
 }
 
@@ -384,8 +389,15 @@ static void handle_timer_get_name(TimerHandle_t xTimer) {
     return;
 }
 
+static int mute_log_vprintf(const char *fmt, va_list l) {
+    return 0;
+}
+
 extern "C" void app_main() {
-    //Initialize NVS for WiFi
+    // Disable esp_log to serial
+    esp_log_set_vprintf(mute_log_vprintf);
+
+    // Initialize NVS for WiFi
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -432,7 +444,7 @@ extern "C" void app_main() {
 
     ring_buffer_init(&rxbuf, RX_RING_BUFFER);
 
-    reti = regcomp(&regex, "\\$Config/Filename=(.*)\\.ya?ml$", REG_EXTENDED);
+    int reti = regcomp(&regex, "\\$Config/Filename=(.*)\\.ya?ml$", REG_EXTENDED);
     if (reti) {
         return;
     }

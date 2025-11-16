@@ -88,7 +88,7 @@ enum class Facility {
     local7,         // local use 7  (local7)
 };
 
-enum Severity {
+enum class Severity {
     emergency = 0,  // Emergency: system is unusable
     alert,          // Alert: action must be taken immediately
     critical,       // Critical: critical conditions
@@ -99,15 +99,22 @@ enum Severity {
     debug,          // Debug: debug-level messages
 };
 
-typedef struct {
+typedef struct syslog_parameters_ {
     uint16_t port;
     char ipv4[20];
+    char hostname[256];
+    Facility facility;
     TaskHandle_t taskHandle;
-} PARAMETER_t;
+    vprintf_like_t vprintfHandle;
+    struct syslog_parameters_ *taskParams;
+} syslog_parameters_t;
 
-#define xBufferSizeBytes 1024
-#define xItemSize 256
+#define xMsgSize 1023
+#define xHeaderSize 321
+#define xBufferSizeBytes xMsgSize * 128
 
 int syslog_vprintf(const char *fmt, va_list l);
 void syslog_udp_client_task(void *pvParameters);
-esp_err_t syslog_udp_init(const char *ipaddr, unsigned long port);
+syslog_parameters_t *syslog_init(Facility facility, const char *hostname, const char *ipaddr, unsigned long port);
+void syslog_set_hostname(syslog_parameters_t *params, const char *hostname);
+void syslog_close(syslog_parameters_t *params);
